@@ -1,0 +1,292 @@
+#!/bin/bash
+
+# Append a commit to someone else's pull request, as a maintainer: put it on
+# top of the PR's actual branch (rebasing it there if it was made on top of a
+# 'git review' checkout) and push it to the contributor's branch. The working
+# tree is never touched; if the commit conflicts with the PR branch, resolving
+# that is left to the user.
+
+. "$(dirname "$(readlink -f "$0")")/git-rebase-lib.sh" || exit 1
+
+GR_CMD="git maintainer-append"
+
+usage() {
+  echo "usage: git maintainer-append [--dry-run] <pr-id> <commit>" >&2
+  exit 2
+}
+
+DRY_RUN=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) DRY_RUN=1; shift ;;
+    -h|--help)    usage ;;
+    --)           shift; break ;;
+    -*)           usage ;;
+    *)            break ;;
+  esac
+done
+
+[ $# -eq 2 ] || usage
+PR=$1
+COMMIT_ARG=$2
+BRANCH=pr-$PR
+
+[[ $PR =~ ^[0-9]+$ ]] || gr_die "not a PR number: $PR"
+
+short() {
+  git rev-parse --short "$1"
+}
+
+# --- Prerequisites ----------------------------------------------------------
+
+git rev-parse --git-dir >/dev/null 2>&1 || gr_die "not in a git repository"
+command -v curl >/dev/null || gr_die "curl is required"
+command -v jq >/dev/null || gr_die "jq is required"
+
+# merge-tree --write-tree, which lets us cherry-pick without a working tree,
+# appeared in git 2.38.
+[[ $(git version) =~ ([0-9]+)\.([0-9]+) ]] &&
+  (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 38) )) ||
+  gr_die "git 2.38 or newer is required"
+
+COMMIT=$(git rev-parse --verify --quiet "$COMMIT_ARG^{commit}") ||
+  gr_die "not a commit: $COMMIT_ARG"
+NUM_PARENTS=$(( $(git rev-list --parents -n 1 "$COMMIT" | wc -w) - 1 ))
+[ "$NUM_PARENTS" -eq 1 ] ||
+  gr_die "$COMMIT_ARG must have exactly one parent (it has $NUM_PARENTS)"
+PARENT=$(git rev-parse "$COMMIT^")
+
+# We are going to move pr-<N>, which we can't do under a checkout.
+if git worktree list --porcelain | grep -qxF "branch refs/heads/$BRANCH"; then
+  gr_die "$BRANCH is checked out; switch to another branch first"
+fi
+
+# --- Look up the PR on GitHub ------------------------------------------------
+
+# Origin's URLs as configured, rather than from 'git remote get-url', which
+# applies insteadOf rewriting: we want any alias in them, so that the fork's
+# URL can be written the same way.
+ORIGIN_URL=$(git config --get-all remote.origin.url | head -n 1)
+[ -n "$ORIGIN_URL" ] || gr_die "there is no remote named origin"
+ORIGIN_PUSH_URL=$(git config --get-all remote.origin.pushurl | head -n 1)
+: "${ORIGIN_PUSH_URL:=$ORIGIN_URL}"
+
+# The host may be an SSH alias, so don't insist on it being github.com; if
+# origin isn't on GitHub, looking up the PR will fail.
+[[ $ORIGIN_URL =~ ([^/:]+)/([^/]+)/?$ ]] ||
+  gr_die "cannot tell which GitHub repository origin is: $ORIGIN_URL"
+OWNER=${BASH_REMATCH[1]}
+REPO=${BASH_REMATCH[2]%.git}
+
+# fork_url <owner/repo>
+#
+# Echo the SSH URL to push to the given repository with, using the same host
+# (which may be an SSH alias) and user as origin's push URL.
+fork_url() {
+  local u=$ORIGIN_PUSH_URL
+  case $u in
+    ssh://*)
+      u=${u#ssh://}
+      echo "ssh://${u%%/*}/$1.git" ;;
+    *://*)
+      # Not SSH; use the plain GitHub SSH URL.
+      echo "$HEAD_SSH" ;;
+    *)
+      # scp-like syntax, [user@]host:path, has a colon before any slash.
+      if [[ $u =~ ^[^/]+: ]]; then
+        echo "${u%%:*}:$1.git"
+      else
+        echo "$HEAD_SSH"   # a local path
+      fi ;;
+  esac
+}
+
+API=${GITHUB_API_URL:-https://api.github.com}
+JSON=$(curl -sSfL -H 'Accept: application/vnd.github+json' \
+         "$API/repos/$OWNER/$REPO/pulls/$PR") ||
+  gr_die "could not look up PR $PR of $OWNER/$REPO on GitHub"
+
+# Fields are separated by \x1f rather than tabs, since read collapses runs of
+# whitespace separators and some fields can be empty.
+IFS=$'\x1f' read -r STATE CAN_MODIFY HEAD_SHA HEAD_REF HEAD_REPO HEAD_HTTPS \
+                    HEAD_SSH BASE_REF BASE_REPO < <(
+  jq -r '[.state, .maintainer_can_modify, .head.sha, .head.ref,
+          .head.repo.full_name, .head.repo.clone_url, .head.repo.ssh_url,
+          .base.ref, .base.repo.full_name]
+         | map(if . == null then "" else tostring end) | join("\u001f")' \
+     <<<"$JSON")
+[ -n "$HEAD_SHA" ] || gr_die "could not parse GitHub's description of PR $PR"
+
+[ "$STATE" = open ] || gr_die "PR $PR is $STATE"
+[ -n "$HEAD_REPO" ] ||
+  gr_die "the repository PR $PR was made from no longer exists"
+
+if [ "${HEAD_REPO,,}" = "${BASE_REPO,,}" ]; then
+  # The PR branch lives in origin itself.
+  PUSH_TO=origin
+else
+  [ "$CAN_MODIFY" = true ] ||
+    gr_die "PR $PR does not allow edits by maintainers"
+  PUSH_TO=$(fork_url "$HEAD_REPO")
+fi
+
+# --- Bring pr-<N> up to date --------------------------------------------------
+
+# Also fetch the PR's base branch, which the already-pushed check below
+# measures against.
+git fetch origin "refs/pull/$PR/head" \
+                 "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" ||
+  gr_die "could not fetch PR $PR"
+PR_HEAD=$(git rev-parse --verify FETCH_HEAD) || gr_die "could not fetch PR $PR"
+
+# GitHub updates refs/pull/<N>/head asynchronously, so for a little while
+# after a push (including one of ours) it lags behind the branch it mirrors.
+# Check it against the branch itself. (The API's head.sha is no help here:
+# unauthenticated responses are cached for a minute.) Read it over anonymous
+# HTTPS rather than from $PUSH_TO, so that the push is the only thing that
+# needs SSH credentials.
+BRANCH_TIP=$(git ls-remote "$HEAD_HTTPS" "refs/heads/$HEAD_REF" | cut -f1)
+[ -n "$BRANCH_TIP" ] ||
+  gr_die "could not find branch '$HEAD_REF' in $HEAD_HTTPS"
+[ "$PR_HEAD" = "$BRANCH_TIP" ] ||
+  gr_die "origin's pull/$PR/head ($(short "$PR_HEAD")) does not match" \
+         "branch '$HEAD_REF' of $HEAD_REPO (${BRANCH_TIP:0:7}), probably" \
+         "because of a recent push. Try again in a minute."
+
+OLD=$(git rev-parse --verify --quiet "refs/heads/$BRANCH")
+if [ -n "$OLD" ] && ! git merge-base --is-ancestor "$OLD" "$PR_HEAD"; then
+  # pr-<N> has commits the PR doesn't. That's fine if the contributor
+  # force-pushed, but not if those commits were made locally, since moving
+  # the branch would orphan them. Tell the two apart by what last moved it.
+  LAST=$(git log -g -1 --format=%gs "refs/heads/$BRANCH" 2>/dev/null)
+  case $LAST in
+    fetch*|"$GR_CMD:"*)
+      VERB=moving; [ -z "$DRY_RUN" ] || VERB="would move"
+      echo "PR $PR was force-pushed; $VERB $BRANCH from $(short "$OLD") to $(short "$PR_HEAD")." ;;
+    *)
+      gr_die "$BRANCH has commits that are not in PR $PR, which moving it" \
+             "would leave behind (it was last moved by: ${LAST:-unknown})." \
+             "Rename it with 'git branch -m $BRANCH <new-name>' and re-run." ;;
+  esac
+fi
+
+if [ -z "$DRY_RUN" ] && [ "$OLD" != "$PR_HEAD" ]; then
+  git update-ref -m "$GR_CMD: fetched PR $PR" \
+    "refs/heads/$BRANCH" "$PR_HEAD" "$OLD" ||
+    gr_die "could not update $BRANCH"
+fi
+
+# --- Has it already been pushed? ----------------------------------------------
+
+if git merge-base --is-ancestor "$COMMIT" "$PR_HEAD"; then
+  echo "$GR_CMD: $(short "$COMMIT") is already in PR $PR."
+  exit 0
+fi
+
+# The pushed copy of a rebased commit has a different hash, so also look for
+# a commit in the PR with the same patch.
+PATCH_ID=$(git show --no-color --no-ext-diff "$COMMIT" |
+           git patch-id --stable | cut -d' ' -f1)
+if [ -n "$PATCH_ID" ]; then
+  PUSHED=$(git log -p --no-color --no-ext-diff --no-merges \
+             "$PR_HEAD" "^origin/$BASE_REF" |
+           git patch-id --stable |
+           while read -r id c; do
+             [ "$id" = "$PATCH_ID" ] && { echo "$c"; break; }
+           done)
+  if [ -n "$PUSHED" ]; then
+    echo "$GR_CMD: $(short "$COMMIT") is already in PR $PR, as $(short "$PUSHED")."
+    exit 0
+  fi
+fi
+
+# --- Put the commit on top of the PR branch ------------------------------------
+
+if [ "$PARENT" = "$PR_HEAD" ]; then
+  NEW=$COMMIT
+else
+  # Cherry-pick in the object database. merge-tree before git 2.40 can't be
+  # told which merge base to use, so build two throwaway commits whose only
+  # common ancestor is a root commit holding the commit's parent tree: one
+  # with the PR tip's tree, one with the commit's own tree. Merging those is
+  # exactly a cherry-pick of the commit onto the PR tip.
+  BASE_C=$(git commit-tree "$PARENT^{tree}" -m base </dev/null) &&
+  OURS_C=$(git commit-tree "$PR_HEAD^{tree}" -p "$BASE_C" -m "PR $PR" </dev/null) &&
+  THEIRS_C=$(git commit-tree "$COMMIT^{tree}" -p "$BASE_C" -m "$(short "$COMMIT")" </dev/null) ||
+    gr_die "could not rebase $(short "$COMMIT") onto PR $PR"
+  OUT=$(git merge-tree --write-tree --name-only "$OURS_C" "$THEIRS_C")
+  RC=$?
+  [ $RC -le 1 ] || gr_die "could not rebase $(short "$COMMIT") onto PR $PR"
+
+  if [ $RC -eq 1 ]; then
+    echo "$GR_CMD: $(short "$COMMIT") conflicts with PR $PR's branch in:" >&2
+    # The conflicted files come after the tree, up to the first blank line.
+    sed -n '2,/^$/{/^$/!s/^/  /p}' <<<"$OUT" >&2
+
+    # Resolving the conflict needs a working tree, which this command avoids
+    # touching (and making a new one can be expensive in a big repository),
+    # so leave it to the user. Detach rather than check out pr-<N>, since a
+    # re-run refuses to work with pr-<N> checked out.
+    echo >&2
+    echo "Cherry-pick it onto the PR's branch yourself, in a worktree of your" >&2
+    echo "choice, resolve the conflict, and then push the result:" >&2
+    echo "  git checkout --detach $(short "$PR_HEAD")" >&2
+    echo "  git cherry-pick $(short "$COMMIT")" >&2
+    echo "  (resolve, 'git add' the resolved files)" >&2
+    echo "  git cherry-pick --continue" >&2
+    echo "  git maintainer-append $PR HEAD" >&2
+    exit 1
+  fi
+
+  TREE=${OUT%%$'\n'*}
+  if [ "$TREE" = "$(git rev-parse "$PR_HEAD^{tree}")" ]; then
+    echo "$GR_CMD: PR $PR already contains the changes of $(short "$COMMIT")."
+    exit 0
+  fi
+
+  # Keep the commit's author, date and exact message.
+  MSG=$(git cat-file commit "$COMMIT")
+  MSG=${MSG#*$'\n\n'}
+  NEW=$(printf '%s\n' "$MSG" |
+        GIT_AUTHOR_NAME=$(git log -1 --format=%an "$COMMIT") \
+        GIT_AUTHOR_EMAIL=$(git log -1 --format=%ae "$COMMIT") \
+        GIT_AUTHOR_DATE=$(git log -1 --format=%ad --date=raw "$COMMIT") \
+        git commit-tree "$TREE" -p "$PR_HEAD") ||
+    gr_die "could not create the rebased commit"
+fi
+
+# --- Confirm and push -----------------------------------------------------------
+
+echo
+if [ "$NEW" = "$COMMIT" ]; then
+  echo "$(short "$COMMIT") is already on top of PR $PR's branch."
+else
+  echo "Rebased $(short "$COMMIT") onto PR $PR's branch as $(short "$NEW")."
+fi
+echo
+git --no-pager log -1 --stat "$NEW"
+echo
+echo "Target: branch '$HEAD_REF' of $HEAD_REPO"
+echo "        ($PUSH_TO)"
+echo
+
+if [ -n "$DRY_RUN" ]; then
+  echo "Dry run: not pushing."
+  exit 0
+fi
+
+read -r -p "Push $(short "$NEW") to PR $PR? [y/N] " ANSWER </dev/tty || ANSWER=
+case $ANSWER in
+  [yY]*) ;;
+  *) echo "Not pushing."; exit 1 ;;
+esac
+
+# A plain push only fast-forwards, so if the contributor has pushed since we
+# fetched, this fails rather than overwriting their work.
+git push "$PUSH_TO" "$NEW:refs/heads/$HEAD_REF" ||
+  gr_die "push failed. If PR $PR has new commits, re-run to rebase onto them."
+
+git update-ref -m "$GR_CMD: pushed to PR $PR" \
+  "refs/heads/$BRANCH" "$NEW" "$PR_HEAD" ||
+  echo "$GR_CMD: pushed, but could not update $BRANCH" >&2

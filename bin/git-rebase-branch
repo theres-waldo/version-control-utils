@@ -1,0 +1,98 @@
+#!/bin/bash
+
+# Rebase <branch> on top of the local baseline, without ever checking out
+# <branch> at its original tip. The branch ref is moved to the result; its
+# previous tip is printed and stays in the reflog.
+
+. "$(dirname "$(readlink -f "$0")")/git-rebase-lib.sh" || exit 1
+
+GR_CMD="git rebase-branch"
+
+usage() {
+  echo "usage: git rebase-branch [--squash | --no-squash] [--baseline <branch>]" >&2
+  echo "                         [--no-fetch] <branch>" >&2
+  exit 2
+}
+
+# How to deal with a branch whose history contains merge commits:
+#   auto  replay the branch's commits, but fall back to squashing if any
+#         merge commit carries changes of its own (see gr_merge_kind)
+#   yes   always apply the branch as a single squashed commit
+#   no    always replay the branch's commits, dropping merge commits
+GR_SQUASH=auto
+FETCH=yes
+
+# Which branch to rebase onto. Empty means work it out from the repository:
+# 'baseline' if there is such a branch, otherwise 'main'.
+BASELINE_ARG=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --squash)     GR_SQUASH=yes; shift ;;
+    --no-squash)  GR_SQUASH=no;  shift ;;
+    --no-fetch)   FETCH=no;      shift ;;
+    --baseline)   [ -n "$2" ] || usage; BASELINE_ARG=$2; shift 2 ;;
+    --baseline=*) BASELINE_ARG=${1#*=}; shift ;;
+    -h|--help)    usage ;;
+    -*)           usage ;;
+    *)            break ;;
+  esac
+done
+
+BRANCH=$1
+[ -n "$BRANCH" ] || usage
+GR_RERUN="git rebase-branch --squash${BASELINE_ARG:+ --baseline $BASELINE_ARG} $BRANCH"
+
+# Work out what we're rebasing and where the result should end up. A local
+# branch is rebased in place; a remote-tracking branch, which we can't move,
+# is rebased into a local branch of the same name minus the remote.
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  SOURCE=refs/heads/$BRANCH
+  TARGET=$BRANCH
+elif git show-ref --verify --quiet "refs/remotes/$BRANCH"; then
+  SOURCE=refs/remotes/$BRANCH
+  TARGET=${BRANCH#*/}
+else
+  gr_die "no such branch: $BRANCH"
+fi
+
+BASELINE=$(gr_baseline "$BASELINE_ARG") || exit 1
+[ "$TARGET" != "$BASELINE" ] || gr_die "$TARGET is the baseline; nothing to rebase onto"
+
+# Pin the source to a commit id: rebasing in place moves refs/heads/$TARGET
+# out from under us before the changes are applied.
+OLD_TIP=$(git rev-parse "$SOURCE") || gr_die "could not resolve $BRANCH"
+
+# Fetch from origin, so that the commit ranges below give the right answer
+# even if the branch is based on newer upstream than I've fetched.
+if [ "$FETCH" = yes ] && git remote get-url origin >/dev/null 2>&1; then
+  git fetch origin || gr_die "could not fetch from origin (use --no-fetch to skip)"
+fi
+
+gr_plan $OLD_TIP $BASELINE "Branch $BRANCH"
+
+if gr_nothing_to_do; then
+  echo "$GR_CMD: $BRANCH has no commits of its own; leaving it unchanged" >&2
+  exit 0
+fi
+
+# Move to the baseline, then point the target branch at it. Doing this
+# before applying anything means that if the replay stops on a conflict, the
+# half-finished rebase is sitting on a real branch rather than a detached
+# HEAD. Note that we only ever check out the baseline's tree, never the
+# branch's original one.
+git checkout --detach $BASELINE || gr_die "could not check out $BASELINE"
+git checkout -B "$TARGET" || gr_die "could not reset $TARGET"
+
+# Leave the pre-rebase tip where git itself would, so 'git reset --hard
+# ORIG_HEAD' undoes this the way it undoes a normal rebase.
+git update-ref ORIG_HEAD $OLD_TIP
+
+if gr_apply $OLD_TIP $BASELINE "$BRANCH (squashed, $GR_NUM_COMMITS commits)"; then
+  echo
+  echo "$TARGET rebased onto $BASELINE. Previous tip was $(git rev-parse --short $OLD_TIP)"
+  echo "('git reset --hard ORIG_HEAD' to undo)."
+else
+  echo "The previous tip of $TARGET was $(git rev-parse --short $OLD_TIP)." >&2
+  exit 1
+fi

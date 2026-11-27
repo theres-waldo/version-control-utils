@@ -1,0 +1,67 @@
+#!/bin/bash
+
+# Apply the changes of pull request <pr-id> on top of the local baseline,
+# without ever checking out the PR branch itself.
+
+. "$(dirname "$(readlink -f "$0")")/git-rebase-lib.sh" || exit 1
+
+GR_CMD="git review"
+
+usage() {
+  echo "usage: git review [--squash | --no-squash] [--baseline <branch>] <pr-id>" >&2
+  exit 2
+}
+
+# How to deal with a PR whose history contains merge commits:
+#   auto  replay the PR's commits, but fall back to squashing if any merge
+#         commit carries changes of its own (see gr_merge_kind)
+#   yes   always apply the PR as a single squashed commit
+#   no    always replay the PR's commits, dropping merge commits
+GR_SQUASH=auto
+
+# Which branch to apply the PR on top of. Empty means work it out from the
+# repository: 'baseline' if there is such a branch, otherwise 'main'.
+BASELINE_ARG=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --squash)     GR_SQUASH=yes; shift ;;
+    --no-squash)  GR_SQUASH=no;  shift ;;
+    --baseline)   [ -n "$2" ] || usage; BASELINE_ARG=$2; shift 2 ;;
+    --baseline=*) BASELINE_ARG=${1#*=}; shift ;;
+    -h|--help)    usage ;;
+    -*)           usage ;;
+    *)            break ;;
+  esac
+done
+
+PR=$1
+[ -n "$PR" ] || usage
+GR_RERUN="git review --squash${BASELINE_ARG:+ --baseline $BASELINE_ARG} $PR"
+
+BASELINE=$(gr_baseline "$BASELINE_ARG") || exit 1
+
+# Go back to baseline
+git checkout $BASELINE || gr_die "could not check out $BASELINE"
+
+# Clean up old branches from previous reviews
+git branch -D pr-$PR pr-$PR-local 2>/dev/null
+
+# Fetch the PR branch
+git fetch origin pull/$PR/head:pr-$PR || gr_die "could not fetch PR $PR"
+
+# Fetch from origin, so that the commit ranges below give the right answer
+# even if the PR's baseline is newer than the upstream I've fetched.
+git fetch origin || gr_die "could not fetch from origin"
+
+gr_plan pr-$PR $BASELINE "PR $PR"
+
+if gr_nothing_to_do; then
+  echo "$GR_CMD: PR $PR has no commits to apply" >&2
+  exit 0
+fi
+
+# Check out a local branch onto which we'll put the PR's changes
+git checkout -b pr-$PR-local || gr_die "could not create pr-$PR-local"
+
+gr_apply pr-$PR $BASELINE "PR $PR (squashed, $GR_NUM_COMMITS commits)"
