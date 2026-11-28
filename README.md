@@ -241,3 +241,113 @@ baseline, with the replay partly applied. The previous tip is printed;
 - Merge classification is conservative. A merge made with a non-default
   strategy may re-merge to a slightly different tree and be called `content`,
   which costs you per-commit granularity but never correctness.
+
+## Jujutsu custom commands: jj review
+
+Ports of the git commands above to [jj](https://jj-vcs.dev/). So far only
+`jj review` has been ported. It does the same job as `git review`, and the
+sections above on [the baseline](#the-baseline),
+[which commits get replayed](#which-commits-get-replayed) and
+[merge commits](#merge-commits) apply to it too, apart from the differences
+described here.
+
+### Install
+
+jj has no automatic `jj-foo` → `jj foo` mapping like git's, so each command
+needs an alias in your jj config (`jj config edit --user`):
+
+```toml
+[aliases]
+review = ["util", "exec", "--", "jj-review"]
+```
+
+Keep the repository's layout: `bin/jj-review` sources
+`../lib/jj-rebase-lib.sh` relative to its own location (after resolving
+symlinks), so either put `bin/` on your `PATH` or symlink `bin/jj-review` into
+a directory that is.
+
+Requires bash, git and jj (tested with jj 0.37). The repository must be backed
+by git, colocated or not.
+
+### jj review
+
+    jj review [--squash | --no-squash] [--baseline <revset>] <pr-id>
+
+Fetches pull request `<pr-id>` and applies its changes on top of the baseline:
+
+    jj review 12345
+
+The result is a copy of the PR's commits on top of the baseline, with the
+bookmark `pr-12345-local` at its tip and a new, empty working-copy commit on
+top of that. Only the files the PR touches change on disk. The PR's own
+commits are left untouched, so the command never needs to check them out.
+
+**Where the PR goes.** jj can only fetch branches, and GitHub publishes PRs as
+`refs/pull/<id>/head`, so the PR is fetched with git, into
+`refs/remotes/pr/12345` in the git repository behind jj. jj sees that as the
+bookmark `12345@pr`, on a remote called `pr` that doesn't really exist. Like
+any untracked remote bookmark it's immutable by default, so jj refuses to
+rewrite the PR's commits by accident. (`git review` uses a branch `pr-12345`
+for this instead.)
+
+**The baseline** is chosen as for `git review`, except that `--baseline` takes
+a revset, which must resolve to exactly one commit. It's resolved *before*
+fetching. That matters because a fetch moves any local bookmark that tracks a
+remote one, and a jj clone's local `main` does that. So with no `baseline`
+bookmark, the PR goes on top of the `main` you had, not the `main` that was
+just fetched.
+
+**`pr-12345-local` doesn't move when you commit.** In git, committing on top of
+a branch you have checked out moves the branch. In jj the bookmark stays where
+it is, so `pr-12345-local` keeps marking the end of the PR's changes and your
+own commits sit above it. Move it yourself if you want, but a re-review
+assumes it still marks the end of the previous review (see below).
+
+**Re-running** picks up new pushes to the PR, including force-pushes. Unlike
+`git review`, which deletes and recreates its branches, it keeps your work:
+
+1. the PR is replayed onto the baseline afresh;
+2. any commits you built on the previous review are rebased onto the new one,
+   as are commits built on the middle of it. If the working copy was among
+   them, it moves too, and you stay on it;
+3. the previous review's copies of the PR's commits are abandoned;
+4. `pr-12345-local` is moved to the new tip.
+
+To tell the previous review's commits apart from the baseline's, the command
+records the baseline it used in the git ref `refs/jj-review/12345/base`. If
+that's missing, only commits on top of `pr-12345-local` are carried forward,
+and the old copies are left in place for you to abandon.
+
+**Undo** is through the operation log. The command prints the operation to
+restore, which is the one right after fetching:
+
+    jj op restore 5f93c98bf996
+
+**Merge commits** are classified using jj's own idea of an empty commit: a
+merge is `trivial` if jj considers it empty, meaning its tree is just the
+merge of its parents, and `content` otherwise. Unlike git's, this works for
+octopus merges and doesn't depend on the git version, so there is no `unknown`.
+The rest is as for `git review`, with one difference: `--no-squash` does not
+throw a `content` merge's work away. jj replays the merge as an ordinary
+commit holding whatever the merge itself changed. An evil merge's edits come
+through intact. A hand-written conflict resolution usually comes out
+conflicted, since it was written against upstream changes the baseline
+doesn't have. That's why `auto` still squashes as soon as it sees a `content`
+merge. Commits that end up empty, such as trivial merges or changes the
+baseline already has, are dropped.
+
+**Conflicts don't stop anything.** jj records them in the commits, so the
+command always finishes, and lists any conflicted commits. To resolve one,
+`jj new` on top of it, fix the files, and `jj squash` the fix into it, or use
+`jj resolve`. Any commits above a resolved one are rebased automatically.
+
+**Cleaning up** is manual for now. `jj abandon` the review and
+`jj bookmark delete pr-12345-local`, then remove the refs from git and
+re-import:
+
+    git --git-dir="$(jj git root)" update-ref -d refs/remotes/pr/12345
+    git --git-dir="$(jj git root)" update-ref -d refs/jj-review/12345/base
+    jj git import
+
+As with `git review`, the result is for building, testing and reading, not for
+pushing back to the PR.

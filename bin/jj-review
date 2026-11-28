@@ -1,0 +1,147 @@
+#!/bin/bash
+
+# Apply the changes of pull request <pr-id> on top of the local baseline,
+# without ever checking out the PR's commits themselves. The jj port of
+# git-review; see "jj review" in README.md.
+
+. "$(dirname "$(readlink -f "$0")")/../lib/jj-rebase-lib.sh" || exit 1
+
+JR_CMD="jj review"
+
+usage() {
+  echo "usage: jj review [--squash | --no-squash] [--baseline <revset>] <pr-id>" >&2
+  exit 2
+}
+
+# How to deal with a PR whose history contains merge commits:
+#   auto  replay the PR's commits, but fall back to squashing if any merge
+#         commit carries changes of its own
+#   yes   always apply the PR as a single squashed commit
+#   no    always replay the PR's commits, dropping trivial merge commits
+JR_SQUASH=auto
+
+# What to apply the PR on top of. Empty means work it out from the
+# repository: the 'baseline' bookmark if there is one, otherwise 'main'.
+BASELINE_ARG=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --squash)     JR_SQUASH=yes; shift ;;
+    --no-squash)  JR_SQUASH=no;  shift ;;
+    --baseline)   [ -n "$2" ] || usage; BASELINE_ARG=$2; shift 2 ;;
+    --baseline=*) BASELINE_ARG=${1#*=}; shift ;;
+    -h|--help)    usage ;;
+    -*)           usage ;;
+    *)            break ;;
+  esac
+done
+
+PR=$1
+[ -n "$PR" ] && [ $# -eq 1 ] || usage
+case "$PR" in
+  *[!0-9]*) jr_die "not a pull request number: $PR" ;;
+esac
+JR_RERUN="jj review --squash${BASELINE_ARG:+ --baseline '$BASELINE_ARG'} $PR"
+
+# The PR's commits live in the bookmark $PR@pr, on a remote 'pr' that doesn't
+# really exist: the PR is fetched straight into refs/remotes/pr/$PR in the
+# backing git repository. jj treats commits on untracked remote bookmarks as
+# immutable, so the PR's own commits can't be rewritten by accident.
+PR_REF=refs/remotes/pr/$PR
+PR_REMOTE_BOOKMARK="remote_bookmarks(exact:\"$PR\", exact:\"pr\")"
+# Where the review ends up, and a private ref recording which baseline it was
+# built on, so that a re-review can tell the old review's commits apart from
+# the baseline's.
+LOCAL=pr-$PR-local
+BASE_REF=refs/jj-review/$PR/base
+
+JR_GIT_DIR=$(jr_git_dir) || jr_die "not in a jj repository backed by git"
+jr_git remote get-url origin >/dev/null 2>&1 || jr_die "no remote named 'origin'"
+
+# Before fetching, which may move the baseline; see jr_resolve_baseline.
+jr_resolve_baseline "$BASELINE_ARG"
+
+# A review left over from an earlier run, if any.
+OLD_TIP=$(jr_jj_bg log --no-graph -r "present(bookmarks(exact:\"$LOCAL\"))" -T 'commit_id ++ "\n"')
+case "$OLD_TIP" in
+  *$'\n'?*) jr_die "$LOCAL is conflicted; point it at one commit and re-run" ;;
+esac
+[ "$OLD_TIP" != "$JR_BASE" ] || OLD_TIP=
+OLD_BASE=
+if [ -n "$OLD_TIP" ]; then
+  OLD_BASE=$(jr_git rev-parse --verify --quiet "$BASE_REF^{commit}")
+fi
+
+# Fetch the PR. jj can only fetch branches, so this goes through git. The '+'
+# lets a re-review follow a force-push.
+jr_git fetch origin "+pull/$PR/head:$PR_REF" || jr_die "could not fetch PR $PR"
+jr_jj git import >/dev/null 2>&1 || jr_die "could not import PR $PR from git"
+
+# Fetch from origin, so that the commit ranges below give the right answer
+# even if the PR's baseline is newer than the upstream I've fetched.
+jr_jj git fetch --remote origin || jr_die "could not fetch from origin"
+
+SOURCE=$(jr_jj_bg log --no-graph -r "exactly($PR_REMOTE_BOOKMARK, 1)" -T 'commit_id' 2>/dev/null) ||
+  jr_die "could not resolve $PR@pr after fetching"
+
+jr_plan "$SOURCE" "$JR_BASE" "PR $PR"
+
+if jr_nothing_to_do; then
+  echo "$JR_CMD: PR $PR has no commits to apply" >&2
+  exit 0
+fi
+
+UNDO_OP=$(jr_op_id)
+
+jr_apply "$SOURCE" "$JR_BASE" "PR $PR (squashed, $JR_NUM_COMMITS commits)"
+
+# Carry forward anything built on an earlier review of this PR, and get rid of
+# that review. If we can't tell which commits were the review, only what's on
+# top of its tip is carried forward, and the old copies are left alone.
+MOVED=0
+WC_MOVED=
+if [ -n "$OLD_TIP" ]; then
+  if [ -n "$OLD_BASE" ]; then
+    OLD_REVIEW="(::$OLD_TIP ~ ::$OLD_BASE) ~ ::$JR_BASE ~ ::$JR_UPSTREAM ~ immutable()"
+  else
+    OLD_REVIEW=$OLD_TIP
+  fi
+  MINE="children($OLD_REVIEW) ~ ($OLD_REVIEW)"
+  MOVED=$(jr_ids "($MINE)::" | grep -c '^')
+  if [ "$MOVED" -gt 0 ]; then
+    [ -n "$(jr_ids "@ & ($MINE)::")" ] && WC_MOVED=yes
+    # Not jr_jj_bg: this may move the working copy, and that should happen.
+    jr_jj rebase -s "$MINE" -o "$JR_TIP" >/dev/null 2>&1 ||
+      jr_die "could not move your commits from the previous review onto the new one"
+  fi
+
+  if [ -n "$OLD_BASE" ]; then
+    jr_jj abandon "$OLD_REVIEW" >/dev/null 2>&1 ||
+      jr_die "could not abandon the previous review's commits"
+  else
+    echo "$JR_CMD: could not tell which commits made up the previous review;" >&2
+    echo "leaving them in place. ('jj log' shows them; 'jj abandon' them if" >&2
+    echo "you don't need them.)" >&2
+  fi
+fi
+
+jr_jj_bg bookmark set "$LOCAL" --allow-backwards -r "$JR_TIP" >/dev/null 2>&1 ||
+  jr_die "could not point $LOCAL at the result"
+jr_git update-ref "$BASE_REF" "$JR_BASE" ||
+  jr_die "could not record the baseline in $BASE_REF"
+
+# End up on top of the review, unless the working copy was among the commits
+# carried forward, in which case it has already moved with them.
+if [ -z "$WC_MOVED" ]; then
+  jr_jj new "$LOCAL" >/dev/null 2>&1 || jr_die "could not check out $LOCAL"
+fi
+
+jr_report_conflicts
+STATUS=$?
+
+echo
+echo "PR $PR applied on top of $JR_BASELINE as $LOCAL."
+[ "$MOVED" -gt 0 ] &&
+  echo "Moved $MOVED commit(s) from the previous review on top of it."
+echo "('jj op restore $(echo "$UNDO_OP" | cut -c1-12)' to undo.)"
+exit $STATUS
