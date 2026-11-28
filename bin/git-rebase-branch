@@ -4,7 +4,7 @@
 # <branch> at its original tip. The branch ref is moved to the result; its
 # previous tip is printed and stays in the reflog.
 
-. "$(dirname "$(readlink -f "$0")")/git-rebase-lib.sh" || exit 1
+. "$(dirname "$(readlink -f "$0")")/../lib/git-rebase-lib.sh" || exit 1
 
 GR_CMD="git rebase-branch"
 

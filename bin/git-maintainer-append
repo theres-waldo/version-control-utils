@@ -6,7 +6,7 @@
 # tree is never touched; if the commit conflicts with the PR branch, resolving
 # that is left to the user.
 
-. "$(dirname "$(readlink -f "$0")")/git-rebase-lib.sh" || exit 1
+. "$(dirname "$(readlink -f "$0")")/../lib/git-rebase-lib.sh" || exit 1
 
 GR_CMD="git maintainer-append"
 
