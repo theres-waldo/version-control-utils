@@ -23,16 +23,10 @@ that change in your working tree are the ones the branch actually touches.
 
 ### Install
 
-Put all four files in one directory on your `PATH`:
+Add the bin/ directory of this repository to your `PATH`.
 
-    git-review              # invoked as 'git review'
-    git-rebase-branch       # invoked as 'git rebase-branch'
-    git-maintainer-append   # invoked as 'git maintainer-append'
-    git-rebase-lib.sh       # shared helpers, sourced by all three
-
-Git turns any `git-foo` on your `PATH` into `git foo`. The scripts locate the
-library next to themselves, resolving symlinks, so symlinking them into
-`~/bin` works.
+Git turns any `git-foo` on your `PATH` into `git foo`, so e.g. `git-review`
+can be invoked as `git review`. 
 
 Requires bash and git. Git 2.38 or newer is recommended — see
 [Merge commits](#merge-commits). `git maintainer-append` requires git 2.38,
