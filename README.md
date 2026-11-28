@@ -1,4 +1,6 @@
-# git-review / git-rebase-branch / git-maintainer-append
+# Version control utilities
+
+## Git custom commands: git-review / git-rebase-branch / git-maintainer-append
 
 Two git subcommands for looking at someone else's changes — a pull request, or
 any branch — **on top of your own baseline**, instead of on top of whatever
@@ -6,7 +8,7 @@ upstream commit they happen to be based on. A third,
 [`git maintainer-append`](#git-maintainer-append), takes a commit you made on
 top of such a review and pushes it to the pull request.
 
-## Why
+### Why
 
 In a repository that is both high-traffic and expensive to build, checking out
 a PR branch is costly. The PR itself usually touches a handful of files that
@@ -19,7 +21,7 @@ work out which commits belong to the branch, check out your baseline (which you
 have already built), and replay just those commits on top of it. The only files
 that change in your working tree are the ones the branch actually touches.
 
-## Install
+### Install
 
 Put all four files in one directory on your `PATH`:
 
@@ -36,7 +38,7 @@ Requires bash and git. Git 2.38 or newer is recommended — see
 [Merge commits](#merge-commits). `git maintainer-append` requires git 2.38,
 plus `curl` and `jq`.
 
-## The baseline
+### The baseline
 
 Both commands apply changes on top of a *baseline* branch, chosen in this
 order:
@@ -49,7 +51,7 @@ order:
 origin/main` or a tag works too. An unknown name is an error, and nothing is
 touched.
 
-## git review
+### git review
 
     git review [--squash | --no-squash] [--baseline <branch>] <pr-id>
 
@@ -66,7 +68,7 @@ PR, so re-running the command picks up new pushes to the PR.
 This relies on the host publishing PRs under `refs/pull/<id>/head`, as GitHub
 does.
 
-## git rebase-branch
+### git rebase-branch
 
     git rebase-branch [--squash | --no-squash] [--baseline <branch>]
                       [--no-fetch] <branch>
@@ -100,7 +102,7 @@ such option, since it has to reach the remote to fetch the PR anyway.
 If the branch has no commits of its own relative to the baseline and upstream,
 it is left alone rather than being reset to the baseline.
 
-## git maintainer-append
+### git maintainer-append
 
     git maintainer-append [--dry-run] <pr-id> <commit>
 
@@ -167,7 +169,7 @@ Some situations make it stop rather than guess:
   `git maintainer-append 12345 HEAD` from there. The exact commands are
   printed.
 
-## Which commits get replayed
+### Which commits get replayed
 
 Everything reachable from the source that is not already in the baseline or in
 `origin/main`:
@@ -180,7 +182,7 @@ the exclusion they would be replayed onto your baseline — dragging in exactly
 the expensive churn these commands exist to avoid. With it, only the branch's
 own work is applied.
 
-## Merge commits
+### Merge commits
 
 `git cherry-pick` refuses merge commits outright, so they need handling. A
 merge commit is only a problem if it contains work that exists nowhere else,
@@ -206,7 +208,7 @@ history looks like. The report says which happened:
 Override with `--squash` (always one commit) or `--no-squash` (always replay,
 accepting that a `content` merge's work will be missing).
 
-## Conflicts
+### Conflicts
 
 The branch's changes can still conflict with your baseline — that is a genuine
 conflict, not a failure of these commands.
@@ -224,7 +226,7 @@ After a failed `git rebase-branch` the branch has already been moved to the
 baseline, with the replay partly applied. The previous tip is printed;
 `git reset --hard ORIG_HEAD` gets you back.
 
-## Notes and limitations
+### Notes and limitations
 
 - `git review` and `git rebase-branch` rewrite history onto a different base,
   so the result is for building, testing and reading — not for pushing back
