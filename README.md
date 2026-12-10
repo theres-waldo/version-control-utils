@@ -1,25 +1,44 @@
 # Version control utilities
 
-## Git custom commands: git-review / git-rebase-branch / git-maintainer-append
+## Git custom commands: git-rebase-branch / git-review / git-maintainer-append
 
-Two git subcommands for looking at someone else's changes — a pull request, or
-any branch — **on top of your own baseline**, instead of on top of whatever
-upstream commit they happen to be based on. A third,
-[`git maintainer-append`](#git-maintainer-append), takes a commit you made on
-top of such a review and pushes it to the pull request.
+Git subcommands for putting a branch **on top of your own baseline**, instead
+of on top of whatever upstream commit it happens to be based on, without
+churning your working tree on the way:
+
+- [`git rebase-branch`](#git-rebase-branch) rebases any branch, your own or
+  someone else's, onto the baseline. It's the most widely useful of the three.
+- [`git review`](#git-review) does the same for a pull request, given just its
+  number, leaving the PR's own branch untouched.
+- [`git maintainer-append`](#git-maintainer-append) takes a commit you made on
+  top of such a review and pushes it to the pull request.
 
 ### Why
 
-In a repository that is both high-traffic and expensive to build, checking out
-a PR branch is costly. The PR itself usually touches a handful of files that
-rebuild in seconds, but the branch is based on some upstream commit that may be
-hours or days of everybody else's commits away from the tree you already have
-built. Checking it out throws that build away.
+In a repository that is both high-traffic and expensive to build, switching
+your working tree between distant commits is costly. A branch usually touches a
+handful of files that rebuild in seconds, but it is based on some upstream
+commit that may be hours or days of everybody else's commits away from the tree
+you already have built. Checking it out throws that build away, and checking
+out your baseline again afterwards throws away another.
 
-Both commands avoid this. They **never check out the source branch**. They
-work out which commits belong to the branch, check out your baseline (which you
-have already built), and replay just those commits on top of it. The only files
-that change in your working tree are the ones the branch actually touches.
+This comes up in two ways:
+
+- **Looking at someone else's changes.** Checking out a PR branch to build and
+  test it drags in all the upstream churn it's based on.
+- **Keeping your own work current.** If you have several patch series on the
+  go, each based on an older upstream, moving them onto a newer one with
+  `git rebase` checks out each branch's old tree before replaying it, so
+  the working tree swings between the old and new baselines once per branch.
+  Instead, update your baseline once, build it once, and run
+  `git rebase-branch` on each branch in turn. Each one only touches the files
+  that branch changes.
+
+`git rebase-branch` and `git review` **never check out the source branch**.
+They work out which commits belong to the branch, check out your baseline
+(which you have already built), and replay just those commits on top of it.
+The only files that change in your working tree are the ones the branch
+actually touches.
 
 ### Install
 
@@ -34,7 +53,7 @@ plus `curl` and `jq`.
 
 ### The baseline
 
-Both commands apply changes on top of a *baseline* branch, chosen in this
+`git rebase-branch` and `git review` apply changes on top of a *baseline* branch, chosen in this
 order:
 
 1. whatever `--baseline <branch>` says, if given;
@@ -45,23 +64,6 @@ order:
 origin/main` or a tag works too. An unknown name is an error, and nothing is
 touched.
 
-### git review
-
-    git review [--squash | --no-squash] [--baseline <branch>] <pr-id>
-
-Fetches pull request `<pr-id>` and applies its changes on top of the baseline:
-
-    git review 12345
-
-It fetches the PR into a branch `pr-12345`, then builds `pr-12345-local` from
-the baseline and puts the PR's changes there. `pr-12345-local` is where you end
-up; `pr-12345` is only ever fetched, never checked out. Both branches are
-deleted and recreated if they are left over from an earlier review of the same
-PR, so re-running the command picks up new pushes to the PR.
-
-This relies on the host publishing PRs under `refs/pull/<id>/head`, as GitHub
-does.
-
 ### git rebase-branch
 
     git rebase-branch [--squash | --no-squash] [--baseline <branch>]
@@ -71,10 +73,20 @@ Rebases an arbitrary branch onto the baseline:
 
     git rebase-branch feature/thing
 
-Unlike `git review`, this **moves the branch**: `feature/thing` ends up
-pointing at the rebased result, and you end up on it. This is what `git rebase
-main feature/thing` would give you, without ever materialising the branch's
-original tree in your working directory.
+This **moves the branch**: `feature/thing` ends up pointing at the rebased
+result, and you end up on it. This is what `git rebase main feature/thing`
+would give you, without ever materialising the branch's original tree in your
+working directory.
+
+To move several branches of your own onto a newer upstream, update the
+baseline first, then rebase each branch in turn:
+
+    # ...move the baseline to the newer upstream, and build it, once...
+    git rebase-branch series-a
+    git rebase-branch series-b
+
+Each `git rebase-branch` starts from the new baseline, so between branches
+only the files that the branches change are rewritten.
 
 The previous tip is printed and saved in `ORIG_HEAD`, so:
 
@@ -90,11 +102,29 @@ resets local `foo` to the result.
 `--no-fetch` skips the `git fetch origin` this command normally starts with.
 The fetch is what keeps `origin/main` current enough for the commit range below
 to be right; skip it when you are offline or the branch is purely local. (It is
-also skipped automatically if there is no `origin` remote.) `git review` has no
-such option, since it has to reach the remote to fetch the PR anyway.
+also skipped automatically if there is no `origin` remote.)
 
 If the branch has no commits of its own relative to the baseline and upstream,
 it is left alone rather than being reset to the baseline.
+
+### git review
+
+    git review [--squash | --no-squash] [--baseline <branch>] <pr-id>
+
+Fetches pull request `<pr-id>` and applies its changes on top of the baseline:
+
+    git review 12345
+
+Unlike `git rebase-branch`, this leaves the PR's own branch where it is. It
+fetches the PR into a branch `pr-12345`, then builds `pr-12345-local` from the
+baseline and puts the PR's changes there. `pr-12345-local` is where you end
+up; `pr-12345` is only ever fetched, never checked out. Both branches are
+deleted and recreated if they are left over from an earlier review of the same
+PR, so re-running the command picks up new pushes to the PR.
+
+This relies on the host publishing PRs under `refs/pull/<id>/head`, as GitHub
+does. There is no `--no-fetch` option, since the command has to reach the
+remote to fetch the PR anyway.
 
 ### git maintainer-append
 
@@ -222,10 +252,12 @@ baseline, with the replay partly applied. The previous tip is printed;
 
 ### Notes and limitations
 
-- `git review` and `git rebase-branch` rewrite history onto a different base,
-  so the result is for building, testing and reading — not for pushing back
-  to the PR or branch. To push a commit you made on top of it, use
-  `git maintainer-append`.
+- `git review` rewrites the PR onto a different base, so the result is for
+  building, testing and reading — not for pushing back to the PR. To push a
+  commit you made on top of it, use `git maintainer-append`. The same goes for
+  `git rebase-branch` on someone else's branch. On your own branch, the result
+  is an ordinary rebase, and you can push it as you would after `git rebase`,
+  as long as your baseline contains nothing that shouldn't go upstream.
 - A branch whose commits are already in `origin/main` but not in your baseline
   has nothing of its own to replay, and is reported as empty. That is
   deliberate: those commits are upstream churn.
